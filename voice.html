@@ -98,12 +98,11 @@ const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAl
 const REC = {}, PL = []; let cur = null;
 const fmt = t => Math.floor(t / 60) + ':' + String(Math.floor(t % 60)).padStart(2, '0');
 const count = () => { const n = Object.keys(REC).length; $('#cnt').textContent = `${n} / ${Q.length}`; $('#pr').style.width = (n / Q.length * 100) + '%'; };
-async function toMp3(blob) {
-  const ac = new (window.AudioContext || window.webkitAudioContext)(); const buf = await ac.decodeAudioData(await blob.arrayBuffer()); ac.close && ac.close();
-  const rate = 22050, len = Math.ceil(buf.duration * rate), off = new OfflineAudioContext(1, len, rate); const src = off.createBufferSource(); src.buffer = buf; src.connect(off.destination); src.start();
-  const f = (await off.startRendering()).getChannelData(0); const pcm = new Int16Array(f.length); for (let i = 0; i < f.length; i++) pcm[i] = Math.max(-1, Math.min(1, f[i])) * 32767;
-  const enc = new lamejs.Mp3Encoder(1, rate, 48), out = []; for (let i = 0; i < pcm.length; i += 1152) { const b = enc.encodeBuffer(pcm.subarray(i, i + 1152)); if (b.length) out.push(b); }
-  const e = enc.flush(); if (e.length) out.push(e); return new Blob(out, { type: 'audio/mpeg' }); }
+function enc(f, inRate) {
+  const rate = 22050, r = inRate / rate, n = Math.floor(f.length / r), pcm = new Int16Array(n);
+  for (let i = 0; i < n; i++) { const x = i * r, j = Math.floor(x), t = x - j, v = (f[j] || 0) * (1 - t) + (f[j + 1] || 0) * t; pcm[i] = Math.max(-1, Math.min(1, v)) * 32767; }
+  const e = new lamejs.Mp3Encoder(1, rate, 48), out = []; for (let i = 0; i < n; i += 1152) { const b = e.encodeBuffer(pcm.subarray(i, i + 1152)); if (b.length) out.push(b); }
+  const z = e.flush(); if (z.length) out.push(z); return new Blob(out, { type: 'audio/mpeg' }); }
 const stopPlay = () => PL.forEach(x => x.pause());
 $$('.q').forEach(box => { const i = +box.dataset.i, rb = box.querySelector('.rec'), tm = box.querySelector('.tm'), st = box.querySelector('.st'), pp = box.querySelector('.pp'), rg = box.querySelector('.pmid input'), ptm = box.querySelector('.ptm'), sh = box.querySelector('.show');
   const a = new Audio(QA[i]); a.preload = 'metadata'; PL.push(a);
@@ -113,19 +112,25 @@ $$('.q').forEach(box => { const i = +box.dataset.i, rb = box.querySelector('.rec
   rg.oninput = () => { if (a.duration) a.currentTime = rg.value / 1000 * a.duration; };
   sh.onclick = () => { const t = box.querySelector('.txt'); t.hidden = !t.hidden; sh.classList.toggle('on', !t.hidden); sh.textContent = t.hidden ? '👁 Посмотреть вопрос' : '🙈 Скрыть вопрос'; };
   rb.onclick = async () => {
-    if (cur && cur.box === box) { cur.mr.stop(); return; }
-    if (cur) cur.mr.stop();
-    let stream; try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (e) { st.textContent = '⚠️ Нет доступа к микрофону. Разреши микрофон в браузере и попробуй ещё раз.'; return; }
+    if (cur && cur.box === box) { cur.stop(); return; }
+    if (cur) cur.stop();
+    const AC = window.AudioContext || window.webkitAudioContext, ac = new AC(); try { await ac.resume(); } catch (e) {}
+    let stream; try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); } catch (e) { ac.close(); st.textContent = '⚠️ Нет доступа к микрофону. Разреши микрофон в браузере и попробуй ещё раз.'; return; }
     stopPlay();
-    const mr = new MediaRecorder(stream), parts = []; const t0 = Date.now(); const iv = setInterval(() => tm.textContent = fmt((Date.now() - t0) / 1000), 250);
-    mr.ondataavailable = e => e.data.size && parts.push(e.data);
-    mr.onstop = async () => { clearInterval(iv); stream.getTracks().forEach(t => t.stop()); cur = null; rb.classList.remove('on'); rb.classList.add('again'); rb.querySelector('.t').textContent = 'Перезаписать'; tm.textContent = '';
-      st.textContent = 'Обрабатываю…';
-      try { const mp3 = await toMp3(new Blob(parts, { type: mr.mimeType })); REC[i] = mp3; box.classList.add('done'); st.textContent = '✓ Записано (' + fmt((Date.now() - t0) / 1000) + '). Послушай себя:';
-        const pb = box.querySelector('.pb'); pb.innerHTML = ''; const a = document.createElement('audio'); a.controls = true; a.src = URL.createObjectURL(mp3); pb.append(a); }
-      catch (e) { st.textContent = '⚠️ Не получилось сохранить запись. Попробуй ещё раз.'; }
-      count(); };
-    mr.start(); cur = { mr, box }; rb.classList.remove('again'); rb.classList.add('on'); rb.querySelector('.t').textContent = 'Остановить'; tm.textContent = '0:00'; st.textContent = 'Идёт запись… Говори!'; };
+    const src = ac.createMediaStreamSource(stream), proc = ac.createScriptProcessor(4096, 1, 1), mute = ac.createGain(), chunks = [];
+    mute.gain.value = 0; proc.onaudioprocess = e => chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    src.connect(proc); proc.connect(mute); mute.connect(ac.destination);
+    const t0 = Date.now(); const iv = setInterval(() => tm.textContent = fmt((Date.now() - t0) / 1000), 250);
+    const stop = () => { clearInterval(iv); cur = null; try { src.disconnect(); proc.disconnect(); mute.disconnect(); } catch (e) {} stream.getTracks().forEach(t => t.stop());
+      const rateIn = ac.sampleRate; ac.close && ac.close();
+      rb.classList.remove('on'); rb.classList.add('again'); rb.querySelector('.t').textContent = 'Перезаписать'; tm.textContent = ''; st.textContent = 'Обрабатываю…';
+      setTimeout(() => { try { let len = 0; chunks.forEach(c => len += c.length); const f = new Float32Array(len); let o = 0; chunks.forEach(c => { f.set(c, o); o += c.length; });
+          if (len < rateIn * 0.5) { st.textContent = '⚠️ Запись слишком короткая. Попробуй ещё раз.'; return; }
+          const mp3 = enc(f, rateIn); REC[i] = mp3; box.classList.add('done'); st.textContent = '✓ Записано (' + fmt(len / rateIn) + '). Послушай себя:';
+          const pb = box.querySelector('.pb'); pb.innerHTML = ''; const a = document.createElement('audio'); a.controls = true; a.src = URL.createObjectURL(mp3); pb.append(a); }
+        catch (e) { st.textContent = '⚠️ Не получилось сохранить запись. Попробуй ещё раз.'; }
+        count(); }, 50); };
+    cur = { stop, box }; rb.classList.remove('again'); rb.classList.add('on'); rb.querySelector('.t').textContent = 'Остановить'; tm.textContent = '0:00'; st.textContent = 'Идёт запись… Говори!'; };
 });
 const b64 = blob => new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result.split(',')[1]); fr.readAsDataURL(blob); });
 $('#sendB').onclick = async () => {
